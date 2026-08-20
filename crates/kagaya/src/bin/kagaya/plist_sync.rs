@@ -23,6 +23,27 @@ pub(crate) fn user_agents_dir() -> PathBuf {
     PathBuf::from(home).join("Library").join("LaunchAgents")
 }
 
+/// Where plists for non-autostart services live.
+///
+/// launchd loads every plist in ~/Library/LaunchAgents at login, and
+/// `KeepAlive = { SuccessfulExit = false }` implies RunAtLoad — launchd must
+/// run the job once to observe an exit status. So any service plist sitting
+/// in LaunchAgents starts at login no matter what RunAtLoad says. The only
+/// way to keep a service out of the boot path is to keep its plist out of
+/// that directory; `launchctl bootstrap` accepts any path.
+pub(crate) fn state_plists_dir() -> PathBuf {
+    crate::utils::state_dir().join("plists")
+}
+
+/// The directory a service's plist belongs in, decided by autostart.
+fn plist_dir(autostart: bool) -> PathBuf {
+    if autostart {
+        user_agents_dir()
+    } else {
+        state_plists_dir()
+    }
+}
+
 const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Run launchctl with a hard deadline. launchd can park a call indefinitely
@@ -115,8 +136,8 @@ pub fn label_for(project: &str, proc: Option<&str>) -> String {
     }
 }
 
-pub fn plist_path_for(project: &str, proc: Option<&str>) -> PathBuf {
-    user_agents_dir().join(format!("{}.plist", label_for(project, proc)))
+fn plist_path_in(dir: &std::path::Path, project: &str, proc: Option<&str>) -> PathBuf {
+    dir.join(format!("{}.plist", label_for(project, proc)))
 }
 
 pub fn plist_exists(project: &str) -> bool {
@@ -126,31 +147,35 @@ pub fn plist_exists(project: &str) -> bool {
 /// Return every plist file under this project: the single `com.kagaya.<project>.plist`
 /// plus any per-process `com.kagaya.<project>.<proc>.plist`. Processes are
 /// returned with `proc_name = Some(...)`, single-proc plist with None.
+///
+/// Both plist locations are scanned. If the same label exists in both (a
+/// crash mid-move), the LaunchAgents copy wins — it is the one launchd loads
+/// at login; the next sync removes the duplicate.
 pub fn plist_paths_for_project(project: &str) -> Vec<(Option<String>, PathBuf)> {
-    let mut out = Vec::new();
-    let dir = user_agents_dir();
-    let single = plist_path_for(project, None);
-    if single.exists() {
-        out.push((None, single));
-    }
+    let mut seen: BTreeMap<Option<String>, PathBuf> = BTreeMap::new();
     let prefix = format!("{}{}.", KAGAYA_PREFIX, project);
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let Some(label) = name.strip_suffix(".plist") else {
-                continue;
-            };
-            let Some(proc) = label.strip_prefix(&prefix) else {
-                continue;
-            };
-            if proc.is_empty() {
-                continue;
+    for dir in [user_agents_dir(), state_plists_dir()] {
+        let single = plist_path_in(&dir, project, None);
+        if single.exists() {
+            seen.entry(None).or_insert(single);
+        }
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let Some(label) = name.strip_suffix(".plist") else {
+                    continue;
+                };
+                let Some(proc) = label.strip_prefix(&prefix) else {
+                    continue;
+                };
+                if proc.is_empty() {
+                    continue;
+                }
+                seen.entry(Some(proc.to_string())).or_insert(entry.path());
             }
-            out.push((Some(proc.to_string()), entry.path()));
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out
+    seen.into_iter().collect()
 }
 
 // ── Command resolution ────────────────────────────────────────────────────────
@@ -504,8 +529,11 @@ fn bootout_label(label: &str, fallback_plist: Option<&PathBuf>) -> Result<(), St
 
 pub fn bootout(project: &str) -> Result<(), String> {
     let label = label_for(project, None);
-    let path = plist_path_for(project, None);
-    bootout_label(&label, Some(&path))
+    let path = plist_paths_for_project(project)
+        .into_iter()
+        .find(|(proc, _)| proc.is_none())
+        .map(|(_, p)| p);
+    bootout_label(&label, path.as_ref())
 }
 
 // Order-independent comparison: `plist::Dictionary` is backed by IndexMap, so
@@ -540,7 +568,9 @@ pub fn sync_service(svc: &ServiceEntry) -> Result<usize, String> {
 		));
     }
 
-    let _ = std::fs::create_dir_all(user_agents_dir());
+    let dir = plist_dir(svc.autostart);
+    let other = plist_dir(!svc.autostart);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {}", dir.display(), e))?;
 
     // Figure out which labels we'll write this pass.
     let wanted_labels: std::collections::HashSet<String> = procs
@@ -563,7 +593,10 @@ pub fn sync_service(svc: &ServiceEntry) -> Result<usize, String> {
 
     for spec in &procs {
         let label = label_for(&svc.name, spec.proc_name.as_deref());
-        let path = plist_path_for(&svc.name, spec.proc_name.as_deref());
+        let path = plist_path_in(&dir, &svc.name, spec.proc_name.as_deref());
+        // A copy in the wrong location (autostart flipped, or a pre-redesign
+        // install) is not caught by the stale loop above — its label is wanted.
+        let displaced = plist_path_in(&other, &svc.name, spec.proc_name.as_deref());
         let new_value = build_plist_value(svc, spec);
 
         // Skip bootout/write/bootstrap if the on-disk plist is already identical —
@@ -572,17 +605,20 @@ pub fn sync_service(svc: &ServiceEntry) -> Result<usize, String> {
             .map(|existing| plist_value_eq(&existing, &new_value))
             .unwrap_or(false);
         if unchanged {
+            let _ = std::fs::remove_file(&displaced);
             continue;
         }
 
         let was_loaded = is_loaded_label(&label);
         let was_running = was_loaded && is_running_label(&label);
         if was_loaded {
-            let _ = bootout_label(&label, Some(&path));
+            let loaded_from = if path.exists() { &path } else { &displaced };
+            let _ = bootout_label(&label, Some(loaded_from));
         }
         new_value
             .to_file_xml(&path)
             .map_err(|e| format!("writing {}: {}", path.display(), e))?;
+        let _ = std::fs::remove_file(&displaced);
         if was_loaded || svc.autostart {
             bootstrap(&path)?;
         }
@@ -594,23 +630,32 @@ pub fn sync_service(svc: &ServiceEntry) -> Result<usize, String> {
     Ok(written)
 }
 
+/// Flip autostart: rewrite RunAtLoad *and move the plist* to the directory
+/// that matches. RunAtLoad alone does not decide boot behaviour — a KeepAlive
+/// plist in LaunchAgents starts at login regardless (see `state_plists_dir`).
 pub fn set_run_at_load(project: &str, value: bool) -> Result<(), String> {
     let plists = plist_paths_for_project(project);
     if plists.is_empty() {
         return Err(format!("no plist for '{}'", project));
     }
-    for (proc_opt, path) in plists {
+    let dir = plist_dir(value);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {}", dir.display(), e))?;
+    for (proc_opt, old_path) in plists {
         let label = label_for(project, proc_opt.as_deref());
-        let mut v = plist::Value::from_file(&path)
-            .map_err(|e| format!("reading {}: {}", path.display(), e))?;
+        let mut v = plist::Value::from_file(&old_path)
+            .map_err(|e| format!("reading {}: {}", old_path.display(), e))?;
         let dict = v
             .as_dictionary_mut()
             .ok_or_else(|| format!("{}: plist root is not a dictionary", label))?;
         dict.insert("RunAtLoad".into(), plist::Value::Boolean(value));
+        let path = plist_path_in(&dir, project, proc_opt.as_deref());
         let was_loaded = is_loaded_label(&label);
         let was_running = was_loaded && is_running_label(&label);
         v.to_file_xml(&path)
             .map_err(|e| format!("writing {}: {}", path.display(), e))?;
+        if path != old_path {
+            let _ = std::fs::remove_file(&old_path);
+        }
         if was_loaded {
             let _ = bootout_label(&label, Some(&path));
         }
@@ -1672,10 +1717,19 @@ fn expected_ports_for(path: &PathBuf, proc_opt: Option<&str>) -> Vec<u16> {
 mod tests {
     use super::{
         filtered_project_plists, format_port_conflict, is_ephemeral_path_dir, parse_etime,
-        parse_service_ports, parse_task_run_state, stable_path_env, task_completed_since,
-        tcp_listener_holders, uptimes_for_pids, wait_for_ports_free, PortHolder, TaskRunState,
+        parse_service_ports, parse_task_run_state, plist_dir, stable_path_env,
+        task_completed_since, tcp_listener_holders, uptimes_for_pids, wait_for_ports_free,
+        PortHolder, TaskRunState,
     };
     use std::path::PathBuf;
+
+    /// The KeepAlive-implies-RunAtLoad fix: only autostart plists may live in
+    /// LaunchAgents, because launchd starts every KeepAlive job it loads there.
+    #[test]
+    fn only_autostart_plists_go_to_launch_agents() {
+        assert!(plist_dir(true).ends_with("Library/LaunchAgents"));
+        assert!(plist_dir(false).ends_with("kagaya/plists"));
+    }
 
     #[test]
     fn ephemeral_path_dirs_are_detected() {

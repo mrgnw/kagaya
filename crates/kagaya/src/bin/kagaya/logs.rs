@@ -66,31 +66,35 @@ pub fn enforce_log_caps() {
         .logs
         .max_mb
         .saturating_mul(MB);
-    let agents_dir = crate::plist_sync::user_agents_dir();
-    let entries = match fs::read_dir(&agents_dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
     let log_root = log_dir();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with(crate::plist_sync::KAGAYA_PREFIX) || !name.ends_with(".plist") {
-            continue;
-        }
-        let path = entry.path();
-        let Some(info) = crate::plist_sync::read_plist_at(&path) else {
-            continue;
+    for dir in [
+        crate::plist_sync::user_agents_dir(),
+        crate::plist_sync::state_plists_dir(),
+    ] {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(_) => continue,
         };
-        let cap = info
-            .working_dir
-            .as_ref()
-            .and_then(|d| fs::read_to_string(d.join("services.toml")).ok())
-            .and_then(|body| parse_log_max_mb(&body))
-            .map(|mb| mb.saturating_mul(MB))
-            .unwrap_or(default_cap);
-        for p in [info.stdout_path, info.stderr_path].into_iter().flatten() {
-            if p.starts_with(&log_root) {
-                let _ = bound_log_file(&p, cap);
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !name.starts_with(crate::plist_sync::KAGAYA_PREFIX) || !name.ends_with(".plist") {
+                continue;
+            }
+            let path = entry.path();
+            let Some(info) = crate::plist_sync::read_plist_at(&path) else {
+                continue;
+            };
+            let cap = info
+                .working_dir
+                .as_ref()
+                .and_then(|d| fs::read_to_string(d.join("services.toml")).ok())
+                .and_then(|body| parse_log_max_mb(&body))
+                .map(|mb| mb.saturating_mul(MB))
+                .unwrap_or(default_cap);
+            for p in [info.stdout_path, info.stderr_path].into_iter().flatten() {
+                if p.starts_with(&log_root) {
+                    let _ = bound_log_file(&p, cap);
+                }
             }
         }
     }
