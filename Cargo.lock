@@ -953,7 +953,7 @@ dependencies = [
 
 [[package]]
 name = "kagaya"
-version = "0.15.0-alpha.5"
+version = "0.15.0-alpha.6"
 dependencies = [
  "axum",
  "clap",

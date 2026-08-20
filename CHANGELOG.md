@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0-alpha.6] - 2026-08-20
+
+Prerelease — `releases/latest` stays on 0.14.1, so the install script and
+`ky self update` are unaffected.
+
+### Fixed
+
+- **`ky autostart off` actually keeps a service out of the boot path.** launchd starts any job with `KeepAlive = { SuccessfulExit = false }` the moment it loads the plist, regardless of `RunAtLoad` — it must run the job once to observe an exit status. Since every plist in `~/Library/LaunchAgents` loads at login, every kagaya service started at boot no matter what autostart said, and a `ky stop` never survived a reboot either (the plist was still on disk and re-bootstrapped at the next login). Plist location now decides boot: autostart plists stay in `~/Library/LaunchAgents`; all others live in `~/.local/state/kagaya/plists/` and are bootstrapped by path, which launchd accepts from anywhere. `ky autostart on|off` moves the file; existing installs migrate organically on the next start/restart/reload-config. Discovered when a rebooted machine restarted five services that had been handed off to another process manager, and both managers fought over the ports.
+- **Plists no longer bake ephemeral fnm paths.** Command resolution and the `PATH` compiled into each plist used the invoking shell's `PATH` verbatim, including fnm's per-session `~/.local/state/fnm_multishells/<pid>_<ts>/bin` symlinks, which vanish at reboot. A service whose command resolved through one failed at the next boot with `Bad CPU type in executable` or exit 127. Ephemeral entries are now rewritten to their stable symlink targets (dead ones dropped), and command resolution prefers stable `PATH` dirs.
+
 ## [0.15.0-alpha.5] - 2026-08-11
 
 Prerelease — `releases/latest` stays on 0.14.1, so the install script and
