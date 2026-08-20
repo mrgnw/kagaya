@@ -168,19 +168,57 @@ fn has_shell_metachars(cmd: &str) -> bool {
         || cmd.contains('~')
 }
 
+/// PATH entries that exist only for the lifetime of one shell session.
+/// fnm's multishell dirs are symlinks named after the shell's PID + timestamp;
+/// they vanish at reboot, so a plist that references one fails to launch later.
+fn is_ephemeral_path_dir(dir: &str) -> bool {
+    dir.contains("fnm_multishells")
+}
+
+/// Rewrite an ephemeral path to its stable symlink target, if possible.
+fn stabilize(p: &std::path::Path) -> Option<PathBuf> {
+    std::fs::canonicalize(p).ok()
+}
+
 fn which_in_path(bin: &str) -> Option<PathBuf> {
     if bin.contains('/') {
         let p = PathBuf::from(bin);
         return if p.is_file() { Some(p) } else { None };
     }
     let path = std::env::var("PATH").ok()?;
-    for dir in path.split(':').filter(|d| !d.is_empty()) {
+    let dirs: Vec<&str> = path.split(':').filter(|d| !d.is_empty()).collect();
+    // Prefer stable dirs; a hit under e.g. fnm_multishells would bake a path
+    // that no longer exists after reboot.
+    for dir in dirs.iter().filter(|d| !is_ephemeral_path_dir(d)) {
         let candidate = PathBuf::from(dir).join(bin);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
+    for dir in dirs.iter().filter(|d| is_ephemeral_path_dir(d)) {
+        let candidate = PathBuf::from(dir).join(bin);
+        if candidate.is_file() {
+            return stabilize(&candidate).or(Some(candidate));
+        }
+    }
     None
+}
+
+/// Replace ephemeral PATH entries with their stable symlink targets so the
+/// PATH baked into a plist survives a reboot. Entries that cannot be resolved
+/// are dropped rather than kept broken.
+fn stable_path_env(path: &str) -> String {
+    path.split(':')
+        .filter(|d| !d.is_empty())
+        .filter_map(|dir| {
+            if is_ephemeral_path_dir(dir) {
+                stabilize(std::path::Path::new(dir)).map(|p| p.to_string_lossy().into_owned())
+            } else {
+                Some(dir.to_string())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 fn build_program_args(cmd: &str) -> Vec<String> {
@@ -363,7 +401,7 @@ fn build_plist_value(svc: &ServiceEntry, spec: &ProcessSpec) -> plist::Value {
     let mut env = spec.env.clone();
     if !env.contains_key("PATH") {
         if let Ok(current_path) = std::env::var("PATH") {
-            env.insert("PATH".into(), current_path);
+            env.insert("PATH".into(), stable_path_env(&current_path));
         }
     }
     if !env.is_empty() {
@@ -1633,11 +1671,48 @@ fn expected_ports_for(path: &PathBuf, proc_opt: Option<&str>) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::{
-        filtered_project_plists, format_port_conflict, parse_etime, parse_service_ports,
-        parse_task_run_state, task_completed_since, tcp_listener_holders, uptimes_for_pids,
-        wait_for_ports_free, PortHolder, TaskRunState,
+        filtered_project_plists, format_port_conflict, is_ephemeral_path_dir, parse_etime,
+        parse_service_ports, parse_task_run_state, stable_path_env, task_completed_since,
+        tcp_listener_holders, uptimes_for_pids, wait_for_ports_free, PortHolder, TaskRunState,
     };
     use std::path::PathBuf;
+
+    #[test]
+    fn ephemeral_path_dirs_are_detected() {
+        assert!(is_ephemeral_path_dir(
+            "/Users/m/.local/state/fnm_multishells/30454_1785507211191/bin"
+        ));
+        assert!(!is_ephemeral_path_dir("/opt/homebrew/bin"));
+        assert!(!is_ephemeral_path_dir("/usr/bin"));
+    }
+
+    #[test]
+    fn stable_path_env_keeps_stable_entries_verbatim() {
+        let path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+        assert_eq!(stable_path_env(path), path);
+    }
+
+    #[test]
+    fn stable_path_env_resolves_ephemeral_symlinks_and_drops_dead_ones() {
+        let tmp = std::env::temp_dir().join(format!("ky-test-path-{}", std::process::id()));
+        let real = tmp.join("real-node/bin");
+        std::fs::create_dir_all(&real).unwrap();
+        let shells = tmp.join("fnm_multishells");
+        std::fs::create_dir_all(&shells).unwrap();
+        let link = shells.join("123_456");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(tmp.join("real-node"), &link).unwrap();
+
+        let live = format!("{}/bin", link.display());
+        let dead = format!("{}/fnm_multishells/999_gone/bin", tmp.display());
+        let input = format!("/usr/bin:{}:{}", live, dead);
+        let out = stable_path_env(&input);
+
+        let canon_real = std::fs::canonicalize(&real).unwrap();
+        assert_eq!(out, format!("/usr/bin:{}", canon_real.display()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn uptimes_batches_every_pid_in_one_call() {
